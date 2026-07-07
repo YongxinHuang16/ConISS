@@ -1,0 +1,19 @@
+name: ConISS
+channels:
+  - conda-forge
+  - pytorch
+  - nvidia
+  - defaults
+dependencies:
+  - python=3.10
+  - pip
+  - numpy
+  - tqdm
+  - sentencepiece
+  - protobuf
+  - pip:
+      - torch
+      - transformers
+      - accelerate
+      - sae-lens
+      - baukit
