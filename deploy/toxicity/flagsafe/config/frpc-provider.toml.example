@@ -1,0 +1,13 @@
+serverAddr = "{{ .Envs.FRP_PROVIDER_ADDR }}"
+serverPort = 80
+transport.protocol = "websocket"
+transport.tls.enable = true
+auth.method = "token"
+auth.token = "{{ .Envs.FRP_TOKEN }}"
+
+[[proxies]]
+name = "safelens-backend-b"
+type = "stcp"
+secretKey = "{{ .Envs.FRP_B_SECRET_KEY }}"
+localIP = "127.0.0.1"
+localPort = 8000

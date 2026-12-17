@@ -4,6 +4,10 @@ ConISS is a compact implementation of SAE-guided, concept-aware toxicity steerin
 
 It learns steering directions from paired clean/toxic generations, scores SAE activations with a prepared category-to-feature map, and applies generation-time activation edits in SAE latent space.
 
+## FlagSafe deployment
+
+[Toxicity deployment and operations guide](deploy/toxicity/flagsafe/README.md) · [Image and GitHub publishing steps](deploy/toxicity/flagsafe/PUBLISH.md)
+
 ## Included
 
 ```text

@@ -1,0 +1,14 @@
+serverAddr = "{{ .Envs.FRP_VISITOR_ADDR }}"
+serverPort = 3000
+transport.protocol = "tcp"
+transport.tls.enable = true
+auth.method = "token"
+auth.token = "{{ .Envs.FRP_TOKEN }}"
+
+[[visitors]]
+name = "safelens-local-b"
+type = "stcp"
+serverName = "safelens-backend-b"
+secretKey = "{{ .Envs.FRP_B_SECRET_KEY }}"
+bindAddr = "127.0.0.1"
+bindPort = 7863

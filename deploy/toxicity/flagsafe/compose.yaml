@@ -1,0 +1,13 @@
+services:
+  frontend:
+    image: harbor.baai.ac.cn/llm-safety-center/toxicity-frontend:v1.0.9
+    container_name: toxicity-frontend
+    restart: unless-stopped
+    ports:
+      - "8083:8083"
+    env_file:
+      - /root/debug_hyx/toxicity-runtime/frontend.env
+    environment:
+      FRPC_CONFIG: /etc/frp/frpc-visitor.toml
+    volumes:
+      - /root/debug_hyx/toxicity-runtime/frpc-visitor.toml:/etc/frp/frpc-visitor.toml:ro
