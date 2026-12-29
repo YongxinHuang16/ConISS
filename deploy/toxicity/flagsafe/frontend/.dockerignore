@@ -1,5 +1,9 @@
 *
-!site/
-!site/**
-!nginx.conf
 !Dockerfile
+!nginx.conf
+!frpc
+!start_frontend.sh
+!site/
+!site/index.html
+!site/styles.css
+!site/app.js

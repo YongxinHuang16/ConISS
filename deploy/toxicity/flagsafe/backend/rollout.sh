@@ -17,7 +17,7 @@ plan|apply)
 import yaml
 with open("/etc/toxicity/job.yaml") as f:
     current = yaml.safe_load(f)["job"]["image"]
-print(current.rsplit(":", 1)[0] + ":v1.0.4")
+print(current.rsplit(":", 1)[0] + ":v1.0.5")
 ')
   fi
   docker exec -i toxicity-lifecycle python -c "$(cat "$here/job_config.py")" "$image" < "$config" > "$work/next"

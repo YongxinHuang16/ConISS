@@ -7,3 +7,15 @@ state/
 *.before-*
 *.live.*
 *.backup*
+
+three-job-runtime*/
+**/jobs/*.yaml
+frpc-visitor.toml
+/frontend/frpc
+/backend/frpc
+/runtime/
+/config/*.local.*
+/config/*.env
+**/jobs/plan.json
+.venv/
+/backend/wheels/*.whl

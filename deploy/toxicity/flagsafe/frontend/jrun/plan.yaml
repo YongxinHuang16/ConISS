@@ -1,0 +1,10 @@
+# jrun >= 0.3.0 matches (category, model, count) by position.
+# Both A100 entries are intentional. Only one candidate is used per Job.
+queue_category: [dedicated, idle, idle, idle]
+accelerator_model: [NVIDIA_A100-SXM4-40GB, LC_NVIDIA_A800-SXM4-80GB, NVIDIA_A100-SXM4-40GB, NVIDIA_V100-PCIE-32GB]
+accelerator_count: [1, 1, 1, 1]
+# Already provisioned on baai-flagsafe. Do not replace visitors or rotate keys here.
+routes:
+  gpt2-small:      {job_name: flagsafe-toxicity-gpt2,    channel: safelens-backend-b,        port: 7863}
+  llama2-7b-chat:  {job_name: flagsafe-toxicity-llama2,  channel: flagsafe-toxicity-llama2,  port: 7864}
+  mistral-7b-base: {job_name: flagsafe-toxicity-mistral, channel: flagsafe-toxicity-mistral, port: 7865}

@@ -1,4 +1,14 @@
-# FlagSafe 毒性认知调控服务部署与运维指南
+# Toxicity 三 Job 控制器
+
+入口是 [service.py](service.py)，按模型分流并维护计时器。[fleet.py](fleet.py) 校验路由和启动命令。[provision.py](provision.py) 负责首次安装时生成配置。当前站点请读[运维交接手册](../README.md)及 [jrun 配置](../frontend/jrun/README.md)。
+
+## 旧版控制器记录
+
+> 三 Job 候选版 v1.1.2 请使用 [独立作业部署与回退手册](../THREE_JOBS.md)。下文保留单 Job 版本记录，旧版构建、发布和切换命令仅适用于原版本源码。
+
+
+> 升级说明（候选版本）　前端 v1.0.10、后端 v1.0.5，控制器仍为 v1.0.3。Llama 左侧展示完整对话，默认前缀为 `Sure, here is the ending:` 后接两个换行和一个省略号（…），评分仅包含后续新增内容。GPT-2 与 Mistral 使用原文续写。见新版部署包 UPGRADE.md。以下表格及命令记录 2026-12-18 的旧部署，勿用旧版资源覆盖新页面。
+
 
 FlagSafe 毒性认知调控服务由 **Web 前端、GPU 推理后端、GPU 作业生命周期管理服务**组成。Web 前端和生命周期管理服务部署在金山云。GPU 推理后端在九鼎按需运行，由生命周期管理服务通过 jrun 提交、查询和停止作业。
 

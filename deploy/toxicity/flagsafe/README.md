@@ -1,123 +1,150 @@
-# FlagSafe Toxicity 部署与运维
+# FlagSafe Toxicity 部署与运维交接
 
-Toxicity 提供诱导生成、SAE 追踪定位和毒性修复。网页和作业控制器常驻金山云，GPU 后端由九鼎按推理请求分配。既有部署日常值班从第 5 节开始；新主机按第 1 至 5 节操作。上传发布包、构建镜像、推送 Harbor 和导入九鼎的逐步说明见 [PUBLISH.md](PUBLISH.md)。
+[正式网站](https://flagsafe.baai.ac.cn/toxicity/) · [项目分支](https://github.com/YongxinHuang16/ConISS/tree/flagsafe-deploy) · [镜像构建、发布和回退](PUBLISH.md)
 
-| 交付项 | 地址或版本 |
+**接管现网请从第 1 节开始。** 新主机或隔离环境请从第 2 节开始。金山云常驻网页和一个控制器。九鼎为三个模型分别提供独立的 GPU Job，用户首次运行所选模型时才申请算力。网页加载和模型下拉框切换都不会申请 GPU。
+
+| 维护对象 | 仓库入口 | 交付版本或用途 |
+| --- | --- | --- |
+| 网页、Nginx、FRP visitor | [页面源码](frontend/site/) · [前端 Dockerfile](frontend/Dockerfile) · [启动脚本](frontend/start_frontend.sh) | 前端 v1.1.4 |
+| 金山云部署 | [compose.yaml](compose.yaml) · [源码构建覆盖文件](compose.build.yaml) | frontend 和 lifecycle 两个服务 |
+| GPU 资源、FRP provider | [前端侧 jrun 配置](frontend/jrun/) · [三路 visitor](config/frpc-visitor.toml.example) | jrun 0.3.0，单模型单卡 |
+| 任务管理 | [控制器源码](lifecycle/service.py) · [镜像](lifecycle/Dockerfile) · [管理脚本](lifecycle/manage.sh) | v1.1.3，独立计时和回收 |
+| GPU 推理 | [后端源码与依赖](backend/) · [后端 Dockerfile](backend/Dockerfile) · [启动脚本](backend/start_backend.sh) | 后端 v1.1.3，三个 Job 共用镜像 |
+
+```text
+浏览器 /toxicity/ → 平台网关 → 金山云 :8083 Nginx
+  ├─ 网页文件 → /usr/share/nginx/html
+  └─ /toxicity/api/* → 127.0.0.1:8091 控制器
+       ├─ jrun-server :8090 → 九鼎提交、查询、停止
+       └─ 模型对应的本地 visitor → 共享 FRPS → 九鼎 provider → Job 内 :8000
+```
+
+控制器和前端共用网络命名空间。仅 8083 用于网关接入。8091 和三个 visitor 只监听容器内的回环地址。共享 jrun-server 和 FRPS 由平台维护，本项目的 Compose 不创建这两项服务。
+
+## 1. 接管金山云现网
+
+以下为 v1.1.3 发布包的部署记录。用容器挂载核对现场路径。旧目录 `/root/debug_hyx/flagsafe_lifecycle` 仅供单 Job 版本追溯。
+
+| 交付项 | 路径 |
 | --- | --- |
-| 正式网站 | [毒性认知调控工具](https://flagsafe.baai.ac.cn/toxicity/) |
-| 项目仓库和分支 | [YongxinHuang16/ConISS · flagsafe-deploy](https://github.com/YongxinHuang16/ConISS/tree/flagsafe-deploy) |
-| 仓库部署入口 | `deploy/toxicity/flagsafe/README.md` |
-| 金山云部署主机 | `vm10-0-10-93`，运维 Mac 使用已配置的 SSH 别名 `baai-flagsafe` |
-| 金山云控制器部署目录、启动说明 | `/root/debug_hyx/flagsafe_lifecycle/`、`/root/debug_hyx/flagsafe_lifecycle/README.md` |
-| 前端镜像 · 团队 Harbor | `harbor.baai.ac.cn/llm-safety-center/toxicity-frontend:v1.0.9` |
-| 前端镜像 · 九鼎 | `harbor.platform.baai-inner.ac.cn/airs-user/a7d74c82-9265-41a6-a5c8-9828efde24ae_e31a8bd7-5c5e-47d5-a070-4ab934bff3c9_yongxinhuang/toxicity-frontend:v1.0.9` |
-| 后端镜像 · 团队 Harbor | `harbor.baai.ac.cn/llm-safety-center/toxicity-backend:v1.0.4` |
-| 后端镜像 · 九鼎 | `toxicity-backend:v1.0.4`；第 5 节命令读取生产实际使用的完整地址 |
-| 控制器镜像 | `toxicity-lifecycle:v1.0.3`，由金山云本机 jrun-server 镜像构建 |
-| 九鼎项目 | 项目集 `baai-safety`、项目 `baai-safety_research`、实验 `flagsafe-toxicity-jrun`、作业 `flagsafe-toxicity-backend` |
+| 金山云机器部署目录 | `/root/debug_hyx/toxicity-three-jobs-v1.1.3` |
+| 启动方式 | `/root/debug_hyx/toxicity-three-jobs-v1.1.3/README.md` 第 4 节，对应[发布包手册](BACKEND_CACHE.md) |
+| 三份运行 YAML 和 plan.json | `/root/debug_hyx/three-job-runtime-v1.1.3/jobs` |
+| 状态与自动关停开关 | `/root/debug_hyx/toxicity-three-jobs-v1.1.3/lifecycle/state` |
+| 九鼎模型与旧镜像的代码覆盖目录 | `/share/project/shared/models/flagsafe/toxity` 和其下的 `deploy/three-jobs-v1.1.3` |
 
-## 1. 准备主机、服务和模型
-
-| 位置 | 部署前确认 |
-| --- | --- |
-| 运维 Mac | 有项目 Harbor 拉取权限、九鼎项目权限和金山云 SSH 权限。按 [上传说明](PUBLISH.md#1-从仓库上传部署文件到金山云) 将本目录放到金山云 `/root/debug_hyx/toxicity-deploy`。 |
-| 金山云 | Docker、Compose v2、Bash、Python 3、curl 可用。共享 `jrun-server` 提供 jrun v0.2.1 HTTP API，宿主机可访问 `127.0.0.1:8090`，前端网络空间可达 `172.17.0.1:8090`。 |
-| 网关和 FRP | 项目网关将 `/toxicity/` 转发到金山云 8083。复用平台 FRPS 和已分配的 B 通道，向平台维护方领取 visitor/provider 连接地址、token 和通道密钥。 |
-| 九鼎共享存储 | 已挂载模型、SAE、评分与修复资源到 `/share/project/shared/models/flagsafe/toxity`（磁盘目录拼写为 `toxity`）。provider 的配置文件放在其 `deploy/frpc-provider-b.toml`。基础权重、平台凭据和共享服务由项目维护方交接。 |
-
-金山云上先做只读检查：
+在有权限的运维终端连接金山云，原运维 Mac 使用 `ssh -t baai-flagsafe bash`。以下命令在金山云 Bash 执行，只读检查容器与状态。
 
 ```bash
 hostname
+cd /root/debug_hyx/toxicity-three-jobs-v1.1.3
+docker inspect toxicity-frontend toxicity-lifecycle --format '{{.Name}} {{.Config.Image}} {{.State.Status}} {{range .Mounts}}{{.Source}} -> {{.Destination}} {{end}}'
+bash lifecycle/manage.sh status
+curl --noproxy '*' -fsS --max-time 15 https://flagsafe.baai.ac.cn/toxicity/api/models | python3 -m json.tool
+```
+
+预期站点返回 `mode=per_model` 和三项模型。控制器的 `job_status_stale=true` 说明最近没有刷新平台记录，需要核实时执行一次 `bash lifecycle/manage.sh status --refresh`。避免用定时任务持续刷新 jrun。检查镜像时同时核对[前端静态版本](frontend/README.md)和[后端运行版本](backend/README.md)。Harbor 上传或九鼎登记不会自动替换现网容器。
+
+现网已经存在同名容器时，保留当前管理方式。前端已经运行、控制器只是停机且挂载和网络仍匹配时，可以使用 `docker start toxicity-lifecycle` 恢复原容器。只有原控制器已移出且完成旧作业核对，才按原发布包说明使用 `start-multi`。单 Job 的 `start` 不适用于这里。不要在原服务旁再启动第二套控制器。
+
+## 2. 在新环境准备依赖
+
+1. 在 Linux amd64 主机准备 Docker Engine、Compose v2、Bash、Python 3.11、PyYAML 和 curl。源码构建还需要 GNU tar 和 sha256sum。使用已有的 Docker 管理权限，后续操作使用同一系统账号。
+2. 申请团队 Harbor 读取权限、九鼎项目集 `baai-safety` 下 `baai-safety_research` 的任务与私有镜像权限，以及共享模型目录的读取权限。核对九鼎后端完整地址。缺少后端镜像时先按[发布手册](PUBLISH.md)导入。
+3. 由平台提供已登录的 jrun HTTP 服务，核对 Docker 默认网桥能访问它。金山云记录为 `http://172.17.0.1:8090`。共享 FRPS 需确认 visitor 地址、provider 地址、token 和三条 STCP 通道的密钥。已有相同名称的 provider 时，先完成旧服务交接。
+4. 网关将 `/toxicity/` 反代到本机 8083。8083 仅向项目网关开放。九鼎 Job 内须能读取[模型、SAE 和修复资源](backend/README.md)。
+
+```bash
+git clone --branch flagsafe-deploy --single-branch https://github.com/YongxinHuang16/ConISS.git
+cd ConISS/deploy/toxicity/flagsafe
 docker compose version
-docker ps -a --format 'table {{.Names}}\t{{.Image}}\t{{.Status}}\t{{.Ports}}'
-curl --noproxy '*' -fsS --max-time 10 http://127.0.0.1:8090/health
-```
-
-已有 `toxicity-frontend`、`toxicity-lifecycle` 和正式 YAML 的主机，沿用现场配置。首次部署才进行以下初始化。
-
-## 2. 配置 FRP、jrun 和资源
-
-在金山云的 Bash 执行。以下复制命令保留已存在的配置文件。
-
-```bash
-cd /root/debug_hyx/toxicity-deploy
-umask 077
-install -d -m 700 /root/debug_hyx/toxicity-runtime /root/debug_hyx/toxicity-jrun-b
-cp -n config/frontend.env.example /root/debug_hyx/toxicity-runtime/frontend.env
-cp -n config/frpc-visitor.toml.example /root/debug_hyx/toxicity-runtime/frpc-visitor.toml
-cp -n config/job.example.yaml /root/debug_hyx/toxicity-jrun-b/toxicity-backend-b.plain.yaml
-```
-
-1. 编辑 `frontend.env`，填入金山云 visitor 可访问的 FRPS 地址、`FRP_TOKEN`、`FRP_B_SECRET_KEY`。visitor 的本机监听为 `127.0.0.1:7863`，与控制器共享网络空间。
-2. 在**有九鼎共享目录写权限的环境**，将 `config/frpc-provider.toml.example` 安装到第 1 节所列路径。已有 B 通道配置时保留现场文件。模板由 frpc 在启动时从环境读取凭据，provider 将请求转到 GPU 容器的 `127.0.0.1:8000`。
-3. 在金山云编辑 `toxicity-backend-b.plain.yaml`，填写九鼎项目集和项目 ID、九鼎镜像详情页复制的完整后端地址、provider 可访问的 FRPS 地址，以及与 visitor 对应的 token 和 B 通道密钥。根据平台部署核对两端入口、协议与端口。生产 YAML 包含运行凭据，只保存在受限目录；提交 Git 时使用 `config/*.example*`。
-4. 确认 jrun 使用有权访问该项目、候选队列和私有镜像的服务身份。查看实际提交者请到九鼎作业详情核对。Harbor 登录用户名、镜像命名空间和网页操作人不能单独证明作业提交者。
-5. `queue_name: auto`；`queue_category: [idle, dedicated]`。按卡型顺序 V100 32 GB、H20 96 GB、H20 141 GB、A800 80 GB、A100 40 GB，数量逐项为 `[2,1,1,1,1]`。每次只分配一种卡型。CPU 8 核、内存 64 GiB、共享内存 16 GiB。V100 已有双卡实机记录；其他卡型的可用性取决于当时队列。
-
-## 3. 启动金山云前端
-
-仅在金山云首次创建前端时执行。容器已存在时先查询现状，镜像替换见第 6 节。
-
-```bash
-cd /root/debug_hyx/toxicity-deploy
+python3 -m venv .venv
+. .venv/bin/activate
+python3 -m pip install PyYAML==6.0.2
 docker login harbor.baai.ac.cn
+```
+
+以下第 3 至 5 节均从本目录执行。使用 Python 3.10 时额外安装 `tomli`。没有旧控制器、旧 YAML 或开发机个人目录也可全新部署。
+
+## 3. 生成运行配置
+
+先在仓库外准备一个权限为 0700 的新目录。下例使用当前运维账号的私有目录。保存目录位置，重新登录时需恢复相同的环境变量。
+
+```bash
+umask 077
+export TOXICITY_HOME="$HOME/.config/flagsafe-toxicity"
+export TOXICITY_RUNTIME="$TOXICITY_HOME/runtime-v1.1.3"
+export TOXICITY_UID="$(id -u)" TOXICITY_GID="$(id -g)"
+export JRUN_BASE_URL=http://172.17.0.1:8090
+mkdir -p "$TOXICITY_HOME"
+chmod 700 "$TOXICITY_HOME"
+cp -n config/runtime.env.example "$TOXICITY_HOME/release.env"
+chmod 600 "$TOXICITY_HOME/release.env"
+vi "$TOXICITY_HOME/release.env"
+```
+
+按[字段说明](frontend/jrun/README.md)完整填写。执行下面命令会在新目录生成 visitor 文件、前端环境、三份模型 YAML 和路由表。目标已存在时程序停止，不覆盖已有文件。配置修改时指定新的版本目录。
+
+```bash
+python3 -B lifecycle/provision.py --env-file "$TOXICITY_HOME/release.env" --out "$TOXICITY_RUNTIME"
+install -d -m 700 lifecycle/state
+docker compose config --quiet
+```
+
+使用 `--quiet` 防止 Compose 打印解析后的环境变量。配置、状态、原始 jrun 调试日志和私钥均不得提交仓库。可选的九鼎调度试算见 [jrun 手册](frontend/jrun/README.md)。
+
+## 4. 启动与验收
+
+使用已发布的前端镜像和仓库构建的控制器。若需要从源码构建前端，按[前端手册](frontend/README.md)选择 Compose 覆盖文件。启动前确认容器名和 8083 没有被原站使用。
+
+```bash
 docker compose pull frontend
-docker compose up -d frontend
+docker compose build lifecycle
+docker compose up -d --no-build --wait
 docker compose ps
-curl --noproxy '*' -fsS http://127.0.0.1:8083/healthz
+curl -fsS --max-time 10 http://127.0.0.1:8083/toxicity/api/models | python3 -m json.tool
+bash lifecycle/manage.sh timeout 1800
+bash lifecycle/manage.sh enable
+bash lifecycle/manage.sh status
 ```
 
-`compose.yaml` 发布 `8083:8083`，并将 visitor 配置只读挂载到正式镜像的 `/etc/frp/frpc-visitor.toml`。容器入口同时启动 frpc 和 Nginx。前端健康检查只说明金山云页面服务可用。
+三项应显示 `auto_stop_enabled=true` 和 `idle_limit_seconds=1800`。没有请求时可以是 `idle` 或 `off`。若启用失败，先查共享网络、状态目录属主和 Nginx 路由。容器健康只证明控制器和 Nginx 就绪。
 
-## 4. 启动作业控制器
+以下业务验收会申请 GPU，应在可使用算力时进行。
 
-在金山云 Bash 执行。第一组命令仅供首次安装。已有控制器升级见 [生命周期手册](lifecycle/README.md#版本升级)。
+1. 在网页分别选择 GPT-2、Llama、Mistral，各运行一次。一次只点击一次「运行模型」。记录三次请求的推理结果和对应的 Job ID。
+2. 查看下列接口。每个已运行模型应有独立 Job ID，健康接口的 `model_key` 应与本次请求一致，CUDA 可用且后端版本符合预期。不同 Job 内都显示 `cuda:0` 很常见，物理分配以九鼎为准。
+3. 切回最先运行的模型，确认仍在空闲期限内时复用原 Job。打开追踪定位和毒性修复，核对原文、分数和修复结果。停止请求后核对各自的自动回收，再次点击应启动新的 Job。
 
 ```bash
-cd /root/debug_hyx/toxicity-deploy
-install -d /root/debug_hyx/flagsafe_lifecycle
-cp -a lifecycle/. /root/debug_hyx/flagsafe_lifecycle/
-cd /root/debug_hyx/flagsafe_lifecycle
-chmod 755 manage.sh
-./manage.sh build
-./manage.sh start
-./manage.sh status
+bash lifecycle/manage.sh status --refresh
+for model in gpt2-small llama2-7b-chat mistral-7b-base; do
+  curl -fsS --max-time 15 "http://127.0.0.1:8083/toxicity/api/health?model_key=$model" | python3 -m json.tool
+  curl -fsS --max-time 15 "http://127.0.0.1:8083/toxicity/api/ready?model_key=$model" | python3 -m json.tool
+done
 ```
 
-版本应为 1.0.3。正式前端镜像已包含 `8091` 代理和异步轮询。先核对路由与 jrun 连通性，再启用正式空闲策略：
+## 5. 值班与恢复
 
-```bash
-docker exec toxicity-frontend grep -n '127.0.0.1:8091' /etc/nginx/conf.d/default.conf
-docker exec toxicity-lifecycle python -c 'import urllib.request; print(urllib.request.urlopen("http://172.17.0.1:8090/health",timeout=10).status)'
-./manage.sh timeout 1800
-./manage.sh enable
-./manage.sh status
-```
+在创建该控制器的目录执行管理脚本，确保 `lifecycle/state` 对应容器的 `/state` 挂载。旧发布包和新检出的仓库可能位于不同目录。
 
-全新启动时控制器默认未开启关停、默认阈值为 21600 秒。以上设置将正式策略设为 30 分钟。状态应为 `auto_stop_enabled: true`、`idle_limit_seconds: 1800`。控制器将正式 YAML 只读挂载至 `/etc/toxicity/job.yaml`。新机如需预览队列匹配，可在发布目录执行 `bash backend/rollout.sh plan`，通过后检查其 dry-run 队列输出。
+| 操作或现象 | 处理 |
+| --- | --- |
+| 查询单个模型 | `bash lifecycle/manage.sh status llama2-7b-chat`，按需加 `--refresh` |
+| 查看控制器日志 | `docker logs --since 15m --tail 100 toxicity-lifecycle`。只分享脱敏的任务名、状态和错误 |
+| 暂停、恢复空闲回收 | `bash lifecycle/manage.sh disable` 保留运行中任务，`bash lifecycle/manage.sh enable` 重新计时 |
+| 持续 Scheduling | 到九鼎按 Job ID 检查排队和额度。auto 在提交时选候选，等待中的作业不会自动换卡。避免重复提交 |
+| 任务被取消 | 核实 UUID 已终止，旧请求返回错误后再次点击。若仍有未跟踪的在线后端，先核对对应通道的 provider 归属 |
+| `submit_outcome_uncertain` 或 `shutdown_inhibited` | 核对九鼎任务、最近一次提交和在途请求，保留状态文件。避免通过删状态或反复重启强制重提 |
+| `api/health` 返回 503 | 先看是否尚未启动。若已 Running，检查 Job 日志和对应 FRP 通道。仅有本地端口监听不能确认 provider 已注册 |
+| `api/ready` 返回 503 | 按 `missing` 核对九鼎挂载和权重文件，特别注意目录实际拼写为 `toxity` |
+| 更新或回退 | 先在网关暂停新分析，确认无在途请求和未决提交，并核对旧 Job 已完成回收。保留旧配置、状态、镜像摘要和原启动方式，按[发布手册](PUBLISH.md)切换 |
 
-## 5. 值班检查和验收
+## 6. 交付验证范围
 
-```bash
-cd /root/debug_hyx/flagsafe_lifecycle
-./manage.sh status
-./manage.sh logs
-docker exec toxicity-lifecycle python -c 'import yaml; print(yaml.safe_load(open("/etc/toxicity/job.yaml"))["job"]["image"])'
-curl --noproxy '*' -fsS --max-time 20 https://flagsafe.baai.ac.cn/toxicity/ | grep -o 'app\.js?assets=[^"]*'
-```
+2026-12-29 在 Linux amd64 独立构建了网页、控制器和推理镜像。控制器与配置测试通过 71 项，包含 jrun 0.3.0 解析和模拟调度。后端镜像通过 27 项 CPU 回归测试。两组前端测试覆盖固定前缀、三种表单、异步请求及轮询恢复。
 
-- **静态网页**。v1.0.9 标记为 `runtime-estimate-3`。首次访问即显示耗时粗估，之后使用本浏览器有效记录校准。资源排队单独展示。打开页面、GET 健康检查、查询分析进度均不启动 GPU。
-- **按需启动**。从网页点击一次「运行模型」。前端向 `/api/run` 请求异步分析，收到编号后轮询 `/api/requests/<id>`。观察控制器从离线进入启动、运行，最终网页返回结果。服务就绪后执行 `curl --noproxy '*' -fsS https://flagsafe.baai.ac.cn/toxicity/api/health`，核对 `backend_version`、`gpu_names`、`visible_gpu_count` 与 `base_model_devices`。后端离线时健康接口可能返回 503。
-- **模型切换**。GPT-2 Small、Mistral-7B Base 续写；Llama-2-7B Chat 使用 assistant prefill。双 V100 上 Llama 和 Mistral 基础模型分卡缓存，成功分析后尝试预加载。定位和修复可能引起置换。切换测试使用同一个 Job，记录健康响应及九鼎日志中的 `model_load`、`source` 和 `elapsed_ms`。
-- **空闲关停**。最后一次分析完成后计时。达到 1800 秒且无活动请求时，控制器经 jrun 停止作业。确认 `phase=off` 和终止状态；下一次网页分析应产生新的 Job UUID。普通 `status` 读缓存，`status --refresh` 主动查询一次九鼎。日志中重复显示 `Cancelled` 指返回的作业状态；发起停止的 HTTP 操作为 `POST /kill`。
-- **故障定位**。网页静态正常但无法分析时，按控制器 → jrun → 九鼎 Job → FRP 顺序检查。金山云用 `docker logs --since 15m toxicity-lifecycle`、`docker logs --since 15m jrun-server`；visitor 日志用 `docker exec toxicity-frontend tail -n 60 /var/log/frpc-visitor.log`。九鼎按准确 UUID 查看队列、拉镜像、模型加载和 provider 日志。共享 jrun 日志可能含其他项目数据，转发前脱敏。
-- **取消与恢复**。启动中作业被取消时，先确认旧 UUID 终止、等待中的请求已结束，再从网页重新点击。遇到 `untracked backend is still online` 时，核对 FRP 7863 连接到的实例与平台作业归属；等待旧通道关闭。按 UUID 操作，避免对同名实验批量停止。详见[异常恢复和验收](lifecycle/README.md#启动中作业取消验收)。
+隔离测试用模拟凭据和本地 FRPS 验证了网页入口、模型列表、三个 visitor 端口，以及三个模型各自的后端启动、健康接口与 provider 注册。此次未占用九鼎 GPU。实际集群配额、模型挂载和推理需在目标环境按第 4 节复验。
 
-## 6. 日常更新、备份与回退
-
-- **只改文档**。更新仓库手册后，可将 `lifecycle/README.md` 单独复制到金山云控制器目录。无需重建容器。
-- **前端发布**。镜像构建、推送和九鼎导入见 [PUBLISH.md](PUBLISH.md)。上传镜像之后，既有容器仍运行原镜像。仅对已部署旧版运行页升级 ETA 时，可在发布目录执行 `python3 frontend/add_toxicity_runtime_estimate.py --deploy`。脚本在金山云打印原静态文件的备份目录。
-- **替换前端容器**。安排维护窗口，记录旧前端镜像摘要、端口、环境文件、挂载和控制器关停状态。先暂停新分析、禁用自动关停并确认 `active_requests=0` 及无未决提交或关停。控制器共享前端网络空间，需先停止并保留旧控制器，再替换前端，随后按第 4 节创建绑定到新前端的控制器，沿用 `state/`。确认路由、分析正常后恢复原关停开关。已有非 Compose 容器时须先处理同名容器；不要在业务运行中直接执行重建。回退时恢复同组旧前端和旧控制器。
-- **后端镜像或卡数**。在 `/root/debug_hyx/toxicity-deploy` 执行 `bash backend/rollout.sh plan`。确认 dry-run 匹配后，在旧作业已结束、控制器无活动请求和保护标记的窗口执行 `bash backend/rollout.sh apply`。这两个操作可传第二个参数指定九鼎的完整 v1.0.4 镜像地址。脚本备份正式 YAML、输出带备份路径的 rollback 命令，重启控制器后校验配置摘要。运行中的 GPU Job 不会因改本地镜像标签而切换版本。
-- **持久化**。保留 `/root/debug_hyx/flagsafe_lifecycle/state/`、正式作业 YAML、FRP 运行配置与脚本打印的备份文件。控制器内存中的异步结果会随容器重启而清空。更多恢复流程见[控制器手册](lifecycle/README.md#暂停和回退)。
+历史参考包括[单 Job 记录](SINGLE_JOB.md)、[从单 Job 到三 Job 的迁移](THREE_JOBS.md)和[显存缓存升级](BACKEND_CACHE.md)。历史包包含旧的页面、镜像名和专用切换脚本，日常操作使用本文。

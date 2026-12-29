@@ -1,127 +1,87 @@
-# Toxicity 上传与发布
+# Toxicity 构建、发布与回退
 
-当前交付版本为前端 v1.0.9、后端 v1.0.4、控制器 v1.0.3。镜像用户直接按[部署手册](README.md)拉取。源代码上传 GitHub、部署文件上传金山云、镜像推送 Harbor、镜像导入九鼎是四个独立操作。
+[现场接管和首次安装](README.md) · [前端](frontend/) · [后端](backend/) · [jrun](frontend/jrun/)
 
-## 1. 从仓库上传部署文件到金山云
+## 1. 已交付镜像
 
-在 **Mac 本地终端**执行。首次获取分支：
+下表记录 2026-12-29 从团队 Harbor 回读并验证的 linux/amd64 镜像。九鼎登记状态和实际拉取路径以平台镜像详情为准。Harbor 的清单摘要和本地 Docker Image ID 是两项不同的标识。
 
-```bash
-git clone --branch flagsafe-deploy --single-branch https://github.com/YongxinHuang16/ConISS.git
-cd ConISS
-git status --short --branch
-git rev-parse HEAD
-ssh baai-flagsafe hostname
-```
+| 名称 | 团队 Harbor 来源 | 清单摘要 |
+| --- | --- | --- |
+| 前端 | `harbor.baai.ac.cn/llm-safety-center/toxicity-frontend:v1.1.4` | `sha256:7863419f277743b1c66966e519c57714da0ce0ce0448365c3dc1bd608a555de4` |
+| 后端 | `harbor.baai.ac.cn/llm-safety-center/toxicity-backend:v1.1.3` | `sha256:6dd774452654ee38445fcec02275d4fb44eb51691d4e28f3bdb157c3a5f1beaa` |
 
-已有检出时，先确认工作区干净，再在仓库根目录执行 `git switch flagsafe-deploy` 和 `git pull --ff-only origin flagsafe-deploy`。SSH 应返回 `vm10-0-10-93`。缺少别名时，请向主机维护方获取该账号的堡垒机连接配置。
+本分支提供从上游基础镜像重建的方案。上表镜像在交接前通过旧应用镜像逐层更新得到，现场也可能沿用旧镜像加启动文件或静态文件覆盖。重建时网关参数由运维设置，启动脚本、镜像分层和摘要可能有差异。新构建用独立标签，保留已发布的两个版本。
 
-在 **Mac 的 ConISS 仓库根目录**执行。只打包指定提交中已纳入 Git 的部署文件，每次上传保留独立版本目录：
+## 2. 从源码重建
 
-```bash
-revision=$(git rev-parse --short=12 HEAD)
-archive="toxicity-deploy-$revision.tar.gz"
-git archive --format=tar.gz -o "/tmp/$archive" HEAD:deploy/toxicity/flagsafe
-shasum -a 256 "/tmp/$archive"
-ssh baai-flagsafe 'mkdir -p /root/debug_hyx/releases'
-scp -O "/tmp/$archive" "baai-flagsafe:/root/debug_hyx/releases/$archive"
-ssh baai-flagsafe "cd /root/debug_hyx/releases && sha256sum '$archive'"
-```
-
-两端摘要一致后，在同一个 Mac 终端执行：
+工作目录为 `deploy/toxicity/flagsafe`。在有 Docker BuildKit、Python 3.11、PyYAML、Node.js 18+、Bash 和 curl 的 Linux amd64 构建机执行。无需模型权重或 GPU。金山云只需要前端和控制器，构建九鼎后端时才需要下载 CUDA 相关依赖。
 
 ```bash
-ssh baai-flagsafe "cd /root/debug_hyx/releases && mkdir -p 'toxicity-$revision' && tar -xzf '$archive' -C 'toxicity-$revision' && test -s 'toxicity-$revision/lifecycle/manage.sh'"
+bash scripts/prepare-frpc.sh
+python3 -B scripts/prepare-wheels.py
+python3 -B scripts/prepare-wheels.py --check
+docker build --platform linux/amd64 -t toxicity-frontend:v1.1.4-handoff frontend
+docker build --platform linux/amd64 -t toxicity-lifecycle:v1.1.3-handoff lifecycle
+docker build --platform linux/amd64 -t toxicity-backend:v1.1.3-handoff backend
+bash scripts/test.sh toxicity-backend:v1.1.3-handoff
 ```
 
-**首次安装**可在同一终端建立稳定入口：
+- `prepare-frpc.sh` 从 frp v0.65.0 官方发布下载 Linux amd64 压缩包，校验压缩包和客户端摘要后复制到两个构建目录。也可将本地压缩包绝对路径传入脚本。Git 忽略二进制文件。
+- `backend/requirements.txt` 列出直接依赖，`requirements.lock` 记录交付镜像相对指定 PyTorch 基础镜像增加或升级的 20 个包。预下载以锁文件校验每个 wheel。可把校验过的 wheel 放入构建机的 `backend/wheels/`。若目录内有 wheel，Docker 构建只使用该目录安装 Python 依赖。基础镜像及 Ubuntu 软件包仍需可访问的镜像源。
+- `scripts/test.sh` 先检查 shell、网页和控制器。指定本地镜像时追加隔离的后端 CPU 测试。要覆盖 jrun 0.3.0 的全部测试，可在构建机虚拟环境里安装对应版本，或将已检出的 [jrun v0.3.0](https://github.com/AISafetyHub/jrun/tree/v0.3.0) 源码根目录加入 `PYTHONPATH`。未安装时 unittest 会标记相应测试为跳过。
+- 服务器已部署的三个 Job 共用后端镜像。现场密钥文件、SSH 私钥、`frpc-visitor.toml`、原始 Job YAML、模型权重、控制器状态和日志都不进入镜像或 Git。
 
-```bash
-ssh baai-flagsafe "ln -sT '/root/debug_hyx/releases/toxicity-$revision' /root/debug_hyx/toxicity-deploy"
-```
+## 3. 发布新版本
 
-如果入口已存在，使用新版本目录进行审核或按维护窗口切换现有链接。不要用归档覆盖运行配置或 `state/`。随后按[部署手册](README.md)执行第 2 至 5 节。
-
-## 2. 构建或复用镜像
-
-在已登录项目 Harbor、可运行 Docker 的构建机上，从仓库 `deploy/toxicity/flagsafe` 目录执行。仓库中的前端 HTML、JS、CSS 和 Nginx 配置取自正式 v1.0.9 发布镜像。基础镜像提供 frpc、Nginx 与进程入口。
+1. 先修改对应服务的版本字段、静态资源版本参数和 Docker 标签。若后端版本升级，需同步更新 [fleet.py](lifecycle/fleet.py) 的镜像允许范围及 `commands()` 中自带源码版本的判断，更新 [jrun 样例](frontend/jrun/) 和测试，再重建控制器。检查工作树只含预期交付文件。
+2. 为每个组件选择新的 SemVer 标签。确认预发布验证通过、目标标签尚不存在且当前 Docker 身份有团队项目写权限。不要覆盖第 1 节的交付标签。
+3. 下列 Bash 命令用于发布刚构建的两个镜像。按提示输入本次批准的全新版本号，并确保与构建标签元数据一致。单独更新组件时只调用相应一行。
 
 ```bash
 docker login harbor.baai.ac.cn
-docker pull harbor.baai.ac.cn/llm-safety-center/toxicity-frontend:v1.0.5
-docker build -t toxicity-frontend:v1.0.9 frontend
-docker image inspect toxicity-frontend:v1.0.9 --format '{{.Id}}'
+publish_toxicity_image() {
+  local source="$1" component="$2" version destination remote
+  read -r -p "$component 新版本（含 v） " version || return 1
+  [[ "$version" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || return 1
+  [[ $(docker image inspect "$source" --format '{{index .Config.Labels "org.opencontainers.image.version"}}') == "$version" ]] || return 1
+  destination="harbor.baai.ac.cn/llm-safety-center/$component:$version"
+  if remote=$(docker buildx imagetools inspect "$destination" 2>&1); then
+    echo '远端标签已存在，未推送'
+    return 1
+  fi
+  case "$remote" in *": not found"*|*"manifest unknown"*) ;; *) echo '无法确认标签状态，未推送'; return 1 ;; esac
+  docker tag "$source" "$destination" &&
+  docker push "$destination" &&
+  docker buildx imagetools inspect "$destination" &&
+  docker pull --platform linux/amd64 "$destination" &&
+  test "$(docker image inspect "$source" --format '{{.Id}}')" = "$(docker image inspect "$destination" --format '{{.Id}}')"
+}
+publish_toxicity_image toxicity-frontend:v1.1.4-handoff toxicity-frontend
+publish_toxicity_image toxicity-backend:v1.1.3-handoff toxicity-backend
 ```
 
-生产部署优先复用现有 Harbor 后端。若要**从源码重建后端**，需要已有 `toxicity-backend:v1.0.2` 作为业务基础镜像，其中包含 Python 依赖、`/app/start_backend.sh` 和业务模块。已有基础镜像时可跳过拉取与重标记，直接从 prefill 步骤构建：
+4. 在[九鼎平台](https://platform-multi.baai.ac.cn/)选择项目集 `baai-safety`、项目 `baai-safety_research`。进入「AI 资产管理 → 镜像管理」，先查同名版本。缺少时选择「添加镜像 → 基于现有镜像」，来源填写完整的 Harbor 地址。前端名称 `toxicity-frontend`，芯片 CPU。后端名称 `toxicity-backend`，芯片 GPU，框架 PyTorch。每个组件登记一次。
+5. 两个版本构建成功后，从详情复制各自的完整拉取地址，记录 Git 提交、源镜像标签、摘要和九鼎地址。将后端地址写入仓库外配置中的 `JIUDING_BACKEND_IMAGE`。导入不会改变已提交的 Job。金山云 Compose 默认使用团队 Harbor 的前端摘要，新发布可通过 `TOXICITY_FRONTEND_IMAGE` 指向新摘要。
+
+## 4. 维护窗口与回退
+
+- 保存当前 Git 提交、原始启动目录、镜像摘要、运行目录、状态目录和自动关停策略。对既有金山云发布包使用其自带的[切换与回退步骤](BACKEND_CACHE.md)，保留原有容器和旧目录。新部署的 Compose 项目按以下流程维护。
+- 在网关暂停新分析。用 `bash lifecycle/manage.sh status --refresh` 核对各模型 `active_requests=0`，无未决提交或等待停止。按 UUID 到九鼎确认旧作业已回收和通道已释放，避免两个控制器同时管理相同名称的任务。停掉控制器不会自动回收九鼎 Job。
+- 在新目录生成并核对配置。继续使用此前的 Compose 项目名、状态目录和对应的 Compose 文件组合。已排空后可用 `docker compose up -d --no-build --force-recreate --wait` 重建两个服务。若前端网络命名空间发生变化，控制器需一并重建。
+- 按[验收章节](README.md#4-启动与验收)验证。若失败，暂停新分析并核对新 Job 已回收，恢复之前的 Git 版本、原始配置和镜像摘要，然后使用原方式重建并复核，最后恢复网关。不要通过清空状态、跨模型复用 Job ID 或反复提交来恢复服务。
+
+## 5. GitHub 维护
+
+目标仓库是 [YongxinHuang16/ConISS](https://github.com/YongxinHuang16/ConISS/tree/flagsafe-deploy)，部署分支是 `flagsafe-deploy`。在 Git 根目录查看差异。只提交源文件、模板、测试和手册。先核对远端最新提交，出现分叉时保留双方修改并人工合并。
 
 ```bash
-docker pull harbor.baai.ac.cn/llm-safety-center/toxicity-backend:v1.0.2
-docker tag harbor.baai.ac.cn/llm-safety-center/toxicity-backend:v1.0.2 toxicity-backend:v1.0.2
-docker build -t toxicity-backend:prefill-rc1 backend/prefill
-docker build -t toxicity-backend:v1.0.4 backend
-docker image inspect toxicity-backend:v1.0.4 --format '{{.Id}}'
-```
-
-两个 Dockerfile 均校验前一层关键源文件的 SHA-256。校验失败时核对基础镜像版本。模型权重由九鼎共享挂载提供。
-
-## 3. 推送团队 Harbor
-
-对于当前已发布的版本，可直接执行本节末尾的清单查询。新发布使用新的版本标签，先核对本地镜像，再 tag、push。以下是本次版本使用的命令；不要用不同内容覆盖已交付的同名标签。
-
-```bash
-docker login harbor.baai.ac.cn
-docker tag toxicity-frontend:v1.0.9 harbor.baai.ac.cn/llm-safety-center/toxicity-frontend:v1.0.9
-docker push harbor.baai.ac.cn/llm-safety-center/toxicity-frontend:v1.0.9
-docker tag toxicity-backend:v1.0.4 harbor.baai.ac.cn/llm-safety-center/toxicity-backend:v1.0.4
-docker push harbor.baai.ac.cn/llm-safety-center/toxicity-backend:v1.0.4
-```
-
-分别记录 push 输出的 `digest: sha256:…`。从有项目读取权限的机器确认两个完整标签：
-
-```bash
-docker manifest inspect harbor.baai.ac.cn/llm-safety-center/toxicity-frontend:v1.0.9 >/dev/null && echo '前端镜像可读'
-docker manifest inspect harbor.baai.ac.cn/llm-safety-center/toxicity-backend:v1.0.4 >/dev/null && echo '后端镜像可读'
-```
-
-本次交付核对的 Harbor 前端清单摘要为 `sha256:f414d496a85ca73424d81b693948b0d4104f83d12601b7912dd91a344950b2d6`。源码重建可能生成不同的镜像清单摘要，需对实际发布物分别记录。
-
-## 4. 在九鼎导入并登记
-
-1. 登录[九鼎平台](https://platform-multi.baai.ac.cn/)，选择项目集 `baai-safety` 和项目 `baai-safety_research`。
-2. 打开「AI 资产管理 → 镜像管理」。先查找目标名称和版本。已有成功记录时直接打开详情复制地址。新版本选择「添加镜像 → 基于现有镜像」。
-3. 分别填入下表，镜像地址填完整的 Harbor 拉取地址。前端和后端单独提交。
-
-| 名称 | 版本 | 类型 | 来源镜像 |
-| --- | --- | --- | --- |
-| `toxicity-frontend` | `v1.0.9` | CPU | `harbor.baai.ac.cn/llm-safety-center/toxicity-frontend:v1.0.9` |
-| `toxicity-backend` | `v1.0.4` | GPU | `harbor.baai.ac.cn/llm-safety-center/toxicity-backend:v1.0.4` |
-
-4. 等平台显示构建成功，打开各镜像详情，复制 `harbor.platform.baai-inner.ac.cn/airs-user/…` 的完整地址，连同来源标签和摘要记入版本交付表。若平台无法读取来源，先核对项目、镜像标签和团队仓库读取权限。
-5. 前端按主机实际拉取的仓库部署；后端 jrun YAML 的 `job.image` 使用九鼎给出的后端完整地址。审核实际运行版本时，检查公网首页静态标记和 GPU 健康接口。导入完成不会替换已经运行的容器或 Job。
-
-## 5. 把后续部署修改上传到 GitHub
-
-在有该仓库写权限的工作站执行，先进入 ConISS 根目录，确认分支和远端。HTTPS 登录使用该机器的 Git 凭据管理器，或已登录的 GitHub CLI。
-
-```bash
-git switch flagsafe-deploy
-git pull --ff-only origin flagsafe-deploy
-git remote get-url origin
+git branch --show-current
+git fetch origin flagsafe-deploy
 git status --short
+git diff --check
+git diff --stat FETCH_HEAD -- README.md deploy/toxicity/flagsafe
+git diff --cached --name-only
 ```
 
-修改 `deploy/toxicity/flagsafe/` 下对应源码、示例和文档后：
-
-```bash
-git add deploy/toxicity/flagsafe
-git diff --cached --stat
-git diff --cached --check
-git diff --cached
-git commit -m "Update FlagSafe Toxicity deployment"
-git push origin HEAD:refs/heads/flagsafe-deploy
-git rev-parse HEAD
-git ls-remote origin refs/heads/flagsafe-deploy
-```
-
-最后两条命令的提交哈希应一致。若远端有别人新提交，先拉取并整合，再重跑检查后正常推送。若启用分支保护，按仓库规则发起以 `flagsafe-deploy` 为目标的合并请求。运行时的密钥、原始正式 YAML、状态、原始日志和模型文件不属于交付源码。
+审核并提交后使用 `git push origin HEAD:refs/heads/flagsafe-deploy`，再用 `git ls-remote origin refs/heads/flagsafe-deploy` 核对远端提交。发布分支与切换运行中服务分开执行。

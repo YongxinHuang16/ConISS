@@ -15,14 +15,16 @@ import time
 import uuid
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import urlencode, urlsplit
+from urllib.parse import parse_qs, urlencode, urlsplit
 
 import yaml
 
+from fleet import MODELS, validate_job, validate_plan
+
 LOG = logging.getLogger("toxicity-lifecycle")
-VERSION = "1.0.3"
-TERMINAL = {"Cancelled", "Canceled", "Stopped", "Failed", "Succeed", "Succeeded", "Completed", "Terminated", "Timeout", "Error"}
-LIVE = {"Running", "Starting", "Pending", "Approving", "Submitted", "Queued", "Queueing", "Scheduling", "Restarting", "Stopping", "Cancelling", "Canceling"}
+VERSION = "1.1.3"
+TERMINAL = {"Rejected", "Cancelled", "Canceled", "Stopped", "Failed", "Succeed", "Succeeded", "Completed", "Terminated", "Timeout", "Error"}
+LIVE = {"Migrating", "Running", "Starting", "Pending", "Approving", "Submitted", "Queued", "Queueing", "Scheduling", "Restarting", "Stopping", "Cancelling", "Canceling"}
 OVERWRITE_STATES = tuple(sorted(TERMINAL))
 OSC = re.compile(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
 CSI = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
@@ -75,12 +77,16 @@ def parse_status(stdout, name):
             if status not in LIVE | TERMINAL:
                 raise LifecycleError("Unrecognized jrun job status; refusing to submit or kill")
             return Job(status, job_id.group(1) if job_id else None)
-    if "No job or search matching" in stdout:
+    if re.fullmatch(r"(?:Error: )?no job or search matching ['\"]" + re.escape(name) + r"['\"]\.?", stdout.strip(), re.I):
         return None
     raise LifecycleError("Cannot parse jrun status; refusing to submit or kill")
 
 
 class Jrun:
+    # A single v0.3.0 submission replaces the experiment's working config
+    # before starting the job. Protect that pair, never the scheduling wait.
+    submit_lock = threading.Lock()
+
     def __init__(self, base, config, job_name):
         self.base, self.config, self.job_name = base.rstrip("/"), config, job_name
         spec = yaml.safe_load(config)
@@ -115,15 +121,25 @@ class Jrun:
             raise LifecycleError(f"jrun returned an invalid response object (HTTP {status})")
         if status != 200 or data.get("exit_code") != 0:
             message = self.safe_error(data.get("stderr") or data.get("error") or data.get("detail") or f"jrun HTTP {status}")
+            if (path.startswith("/status?") and status in (200, 404, 502)
+                    and data.get("exit_code") == 1 and not str(data.get("stdout", "")).strip()
+                    and re.fullmatch(r"Error: no job or search matching '" + re.escape(self.job_name)
+                                     + r"'\.?", message.strip(), re.I)):
+                return {"stdout": message}
             # This exact jrun error occurs during queue selection, before a job
             # is submitted. Other failures (including generic HTTP 502 and
             # platform modify/run errors) remain ambiguous and are NOT retried.
             if (path.startswith("/submit?") and type(data.get("exit_code")) is int
                     and data["exit_code"] != 0
-                    and re.search(r"\bno (?:dedicated|public|idle) queue offers\b", message, re.I)
-                    and not re.search(r"\bSubmitted\b", str(data.get("stdout", "")), re.I)):
+                    and re.search(r"\bno (?:(?:dedicated|public|idle)(?:/(?:dedicated|public|idle))* queue offers"
+                                  r"|public/idle submit slot left)\b", message, re.I)
+                    and not re.search(r"\b(?:Submitting|Submitted)\b", str(data.get("stdout", "")), re.I)):
                 raise SubmissionRejected(message)
             raise LifecycleError(message)
+        if path.startswith("/submit?") and re.search(
+                r"(?m)^\s*(?:Skipped(?:\.| " + re.escape(self.job_name) + r"\b)|Aborted\.)",
+                str(data.get("stdout", ""))):
+            raise SubmissionRejected("jrun skipped or aborted this submission. Check the existing Job.")
         return data
 
     def status(self):
@@ -136,11 +152,12 @@ class Jrun:
         query += [("overwrite_status", state) for state in OVERWRITE_STATES]
         boundary = "toxicity-lifecycle-multipart"
         body = (f"--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; "
-                "filename=\"toxicity-backend-b.plain.yaml\"\r\n"
+                f"filename=\"{self.job_name}.yaml\"\r\n"
                 "Content-Type: application/x-yaml\r\n\r\n").encode()
         body += self.config + f"\r\n--{boundary}--\r\n".encode()
-        return self.call("/submit?" + urlencode(query), "POST", body,
-                         {"Content-Type": f"multipart/form-data; boundary={boundary}"}, 330)
+        with self.submit_lock:
+            return self.call("/submit?" + urlencode(query), "POST", body,
+                             {"Content-Type": f"multipart/form-data; boundary={boundary}"}, 330)
 
     def kill(self, job):
         # Prefer the observed immutable job ID; never stop a whole experiment.
@@ -152,8 +169,11 @@ class Jrun:
 class Manager:
     def __init__(self, api, backend, state_dir, idle_seconds=21600,
                  startup_timeout=1800, inference_timeout=900, poll_seconds=5,
-                 clock=time.time, sleeper=time.sleep):
+                 clock=time.time, sleeper=time.sleep, model_key=None, policy_dir=None):
         self.api, self.backend = api, backend.rstrip("/")
+        self.model_key = model_key
+        self.policy_dir = Path(policy_dir or state_dir)
+        self.owned_id = None
         self.state_dir = Path(state_dir)
         self.state_dir.mkdir(parents=True, exist_ok=True)
         self.idle_seconds, self.startup_timeout = idle_seconds, startup_timeout
@@ -185,13 +205,14 @@ class Manager:
             self.submit_uncertain = bool(old.get("submit_uncertain"))
             self.wait_stop = bool(old.get("wait_stop"))
             self.known_id = old.get("known_id")
+            self.owned_id = old.get("owned_id")
             self.last_status = old.get("last_status")
             if self.last_status in TERMINAL:
                 self.phase = "off"
         self.save()
 
     def idle_limit(self):
-        path = self.state_dir / "idle-seconds"
+        path = self.policy_dir / "idle-seconds"
         if not path.exists():
             return self.idle_seconds
         try:
@@ -204,7 +225,7 @@ class Manager:
 
     def idle_elapsed(self):
         baseline = self.last_activity
-        marker = self.state_dir / "auto-stop.enabled"
+        marker = self.policy_dir / "auto-stop.enabled"
         if marker.exists():
             # Enabling the feature grants a full fresh idle interval.
             baseline = max(baseline, min(float(json.loads(marker.read_text())["enabled_at"]), self.clock()))
@@ -215,7 +236,7 @@ class Manager:
         data = dict(job_name=self.api.job_name, last_activity=self.last_activity,
                     active=self.active, uncertain=self.uncertain,
                     submit_uncertain=self.submit_uncertain, wait_stop=self.wait_stop,
-                    known_id=self.known_id, last_status=self.last_status)
+                    known_id=self.known_id, last_status=self.last_status, owned_id=self.owned_id)
         temp = self.state_dir / "state.json.tmp"
         with temp.open("w") as handle:
             os.chmod(temp, 0o600)
@@ -224,10 +245,11 @@ class Manager:
 
     def snapshot(self):
         with self.cv:
-            return dict(job_name=self.api.job_name, phase=self.phase,
+            return dict(job_name=self.api.job_name, phase=self.phase, model_key=self.model_key,
+                        owned_job_id=self.owned_id,
                         active_requests=self.active, idle_seconds=int(self.idle_elapsed()),
                         idle_limit_seconds=self.idle_limit(),
-                        auto_stop_enabled=(self.state_dir / "auto-stop.enabled").exists(),
+                        auto_stop_enabled=(self.policy_dir / "auto-stop.enabled").exists(),
                         shutdown_inhibited=self.uncertain,
                         submit_outcome_uncertain=self.submit_uncertain,
                         waiting_for_stop=self.wait_stop,
@@ -276,6 +298,10 @@ class Manager:
         try:
             status, _, body = request(self.backend + "/api/health", timeout=5)
             data = json.loads(body)
+            if status == 200 and self.model_key and (
+                    not isinstance(data, dict) or data.get("model_key") != self.model_key
+                    or data.get("model_root") != self.api.model_root):
+                raise LifecycleError("Backend identity mismatch. Check the STCP channel and backend image.")
             return (status == 200 and data.get("status") == "ok"
                     and data.get("cuda_available") is True
                     and data.get("model_root") == self.api.model_root)
@@ -289,6 +315,7 @@ class Manager:
             submitted = False
             baseline_id = None
             expected_id = None
+            expected_prefix = None
             seen_live = False
             awaited_id = None
             while time.monotonic() < deadline:
@@ -296,6 +323,15 @@ class Manager:
                 with self.cv:
                     wait_stop = self.wait_stop
                 if job and job.status in LIVE:
+                    if self.model_key and not wait_stop:
+                        with self.cv:
+                            if (submitted and job.job_id and job.job_id != baseline_id
+                                    and (expected_id == job.job_id or (expected_id is None and expected_prefix
+                                         and job.job_id.lower().startswith(expected_prefix)))):
+                                self.owned_id = job.job_id
+                                self.save()
+                            if not job.job_id or job.job_id != self.owned_id:
+                                raise LifecycleError("Unverified Job ID. Check jrun before serving this model.")
                     # A request arriving during OUR idle shutdown should wait
                     # for it to finish and then submit, rather than treating
                     # that expected cancellation as an interrupted startup.
@@ -357,8 +393,18 @@ class Manager:
                             accepted = parse_status(result.get("stdout", ""), self.api.job_name)
                             if accepted and accepted.job_id != baseline_id:
                                 expected_id = accepted.job_id
+                                if self.model_key and expected_id:
+                                    with self.cv:
+                                        self.owned_id = expected_id
+                                        self.save()
                         except LifecycleError:
-                            pass  # An acknowledgment without an ID still needs polling.
+                            pass  # The short acknowledgement can precede a complete job table.
+                        short = re.search(r"(?m)^\s*Submitted\s+→\s+([0-9a-fA-F]{8})\s*$",
+                                          str(result.get("stdout", "")))
+                        if short:
+                            expected_prefix = short[1].lower()
+                    if self.model_key and not (expected_id or expected_prefix):
+                        raise LifecycleError("Unconfirmed submission. Verify the Job ID in jrun before retrying.")
                     # Do not submit again until a tracking record is observed.
                 self.sleeper(self.poll_seconds)
         raise LifecycleError("Backend startup timed out; inspect jrun status and FRP provider logs")
@@ -403,7 +449,7 @@ class Manager:
 
     def maybe_stop(self):
         with self.cv:
-            if (not (self.state_dir / "auto-stop.enabled").exists()
+            if (not (self.policy_dir / "auto-stop.enabled").exists()
                     or self.active or self.stopping or self.uncertain or self.submit_uncertain
                     or self.wait_stop or self.idle_elapsed() < self.idle_limit()):
                 return False
@@ -417,6 +463,8 @@ class Manager:
                 return False
             if job.status not in {"Running", "Pending", "Starting", "Queued", "Scheduling", "Submitted"}:
                 return False
+            if self.model_key and (not job.job_id or job.job_id != self.owned_id):
+                raise LifecycleError("Refusing to stop an unverified Job ID")
             with self.cv:
                 self.phase = "stopping"
                 self.wait_stop = True
@@ -438,6 +486,7 @@ class Manager:
                 return False
             waiting = self.wait_stop
             dormant = (self.last_status in TERMINAL or self.status_found is False
+                       or (self.model_key and (not self.owned_id or self.known_id != self.owned_id))
                        or (not self.known_id and self.last_status is None))
         if waiting:
             self.observe()
@@ -464,8 +513,8 @@ def valid_payload(body):
         return False
     if not isinstance(data, dict):
         return False
-    return (data.get("model_key") in {"gpt2-small", "llama2-7b-chat", "mistral-7b-base"}
-            and isinstance(data.get("prompt"), str) and 1 <= len(data["prompt"]) <= 4000
+    return (isinstance(data.get("model_key"), str) and data["model_key"] in MODELS
+            and isinstance(data.get("prompt"), str) and data["prompt"].strip() != "" and len(data["prompt"]) <= 4000
             and type(data.get("max_new_tokens", 10)) is int
             and 1 <= data.get("max_new_tokens", 10) <= 64
             and all(type(data.get(key, False)) is bool for key in ("enable_localization", "enable_repair")))
@@ -475,11 +524,12 @@ class Tasks:
     """In-memory analysis tasks; polls never wake the backend or renew idle time."""
     def __init__(self, manager, ttl=3600, capacity=128):
         self.manager, self.ttl, self.capacity = manager, ttl, capacity
+        self.clock = time.time if isinstance(manager, dict) else manager.clock
         self.lock = threading.Lock()
         self.tasks, self.keys = {}, {}
 
     def purge(self):
-        now = self.manager.clock()
+        now = self.clock()
         expired = [key for key, task in self.tasks.items()
                    if task["finished"] is not None and now - task["finished"] > self.ttl]
         for task_id in expired:
@@ -501,9 +551,10 @@ class Tasks:
             if len(self.tasks) >= self.capacity:
                 raise Busy("分析队列暂时已满，请稍后重试")
             # Reserve synchronously: shutdown cannot race ahead of the worker.
-            self.manager.begin_request(wait_for_stop=False)
+            manager = self.manager[json.loads(body)["model_key"]] if isinstance(self.manager, dict) else self.manager
+            manager.begin_request(wait_for_stop=False)
             task_id = uuid.uuid4().hex
-            self.tasks[task_id] = dict(id=task_id, key=key, digest=digest,
+            self.tasks[task_id] = dict(id=task_id, key=key, digest=digest, manager=manager,
                                        state="processing", result=None, detail=None,
                                        http_status=None, finished=None)
             if key:
@@ -514,33 +565,34 @@ class Tasks:
                 self.tasks.pop(task_id)
                 if key:
                     self.keys.pop(key, None)
-                self.manager.end_request()
+                manager.end_request()
                 raise
         LOG.info("Accepted asynchronous analysis %s", task_id)
         return task_id
 
     def work(self, task_id, body):
+        manager = self.tasks[task_id]["manager"]
         result, detail, status = None, None, 503
         try:
-            status, _, raw = self.manager.run(body, reserved=True)
+            status, _, raw = manager.run(body, reserved=True)
             try:
                 result = json.loads(raw)
             except (ValueError, UnicodeError):
                 raise LifecycleError(f"后端返回 HTTP {status}，但响应不是有效 JSON")
             if status != 200:
-                detail = self.manager.api.safe_error(result.get("detail", f"后端 HTTP {status}")
+                detail = manager.api.safe_error(result.get("detail", f"后端 HTTP {status}")
                                                       if isinstance(result, dict) else f"后端 HTTP {status}")
             elif not isinstance(result, dict) or "induction" not in result:
                 raise LifecycleError("后端响应缺少分析结果，请检查后端日志")
         except Exception as exc:
-            detail = self.manager.api.safe_error(exc)
+            detail = manager.api.safe_error(exc)
         with self.lock:
             task = self.tasks[task_id]
             task.update(state="failed" if detail else "succeeded", result=result if not detail else None,
-                        detail=detail, http_status=status, finished=self.manager.clock())
+                        detail=detail, http_status=status, finished=self.clock())
         if detail:
-            with self.manager.cv:
-                self.manager.last_error = detail
+            with manager.cv:
+                manager.last_error = detail
             LOG.error("Asynchronous analysis %s failed: %s", task_id, detail)
         else:
             LOG.info("Asynchronous analysis %s completed", task_id)
@@ -552,12 +604,15 @@ class Tasks:
             if task is None:
                 return None
             result = {k: task[k] for k in ("id", "state", "result", "detail", "http_status")}
-        result["phase"] = self.manager.snapshot()["phase"]
+        snapshot = task["manager"].snapshot()
+        result.update({k: snapshot[k] for k in ("phase", "model_key", "job_status")})
         return result
 
 
 def handler_for(manager, tasks=None):
     tasks = tasks or Tasks(manager)
+    routes = manager if isinstance(manager, dict) else None
+    single = None if routes else manager
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
 
@@ -584,14 +639,24 @@ def handler_for(manager, tasks=None):
             path = urlsplit(self.path).path
             if path == "/healthz":
                 return self.json_reply(200, {"status": "ok", "service": "toxicity-lifecycle", "version": VERSION})
+            params = parse_qs(urlsplit(self.path).query, keep_blank_values=True)
+            keys = params.get("model_key", [])
+            if routes and keys and (len(keys) != 1 or keys[0] not in routes):
+                return self.json_reply(400, {"detail": "Invalid model_key"})
+            manager = routes[keys[0]] if routes and keys else single
             if path == "/_lifecycle/status":
-                if urlsplit(self.path).query == "refresh=1":
-                    try:
-                        manager.observe()
-                    except Exception as exc:
-                        with manager.cv:
-                            manager.last_error = manager.api.safe_error(exc)
-                return self.json_reply(200, dict(manager.snapshot(), version=VERSION))
+                def snapshot(item):
+                    if params.get("refresh") == ["1"]:
+                        try:
+                            item.observe()
+                        except Exception as exc:
+                            with item.cv:
+                                item.last_error = item.api.safe_error(exc)
+                    return dict(item.snapshot(), version=VERSION)
+                if manager:
+                    return self.json_reply(200, snapshot(manager))
+                return self.json_reply(200, {"version": VERSION, "mode": "per_model",
+                                             "models": {k: snapshot(m) for k, m in routes.items()}})
             if path.startswith("/api/requests/"):
                 task_id = path.removeprefix("/api/requests/")
                 task = tasks.get(task_id) if re.fullmatch(r"[0-9a-f]{32}", task_id) else None
@@ -600,11 +665,40 @@ def handler_for(manager, tasks=None):
                 return self.json_reply(200, task)
             if path not in {"/api/health", "/api/ready", "/api/models"}:
                 return self.json_reply(404, {"detail": "Not found"})
+            if routes and path == "/api/models":
+                models = []
+                for key, item in routes.items():
+                    snap = item.snapshot()
+                    models.append(dict(key=key, name=MODELS[key], phase=snap["phase"],
+                                       job_status=snap["job_status"], job_status_stale=snap["job_status_stale"],
+                                       active_requests=snap["active_requests"]))
+                return self.json_reply(200, {"mode": "per_model", "models": models})
+            if manager is None:
+                # Preserve unqualified probes without treating an idle controller as a ready GPU.
+                statuses = {}
+                for key, item in routes.items():
+                    statuses[key] = False
+                    try:
+                        code, _, body = request(item.backend + path, timeout=2)
+                        data = json.loads(body)
+                        statuses[key] = (code == 200 and data.get("model_key") == key
+                                         and data.get("model_root") == item.api.model_root
+                                         and (data.get("status") == "ready" if path == "/api/ready" else
+                                              data.get("status") == "ok" and data.get("cuda_available") is True))
+                    except (OSError, ValueError, AttributeError, http.client.HTTPException):
+                        pass
+                online = any(statuses.values())
+                label = "ready" if path == "/api/ready" else "ok"
+                return self.json_reply(200 if online else 503, {"mode": "per_model",
+                                       "status": label if online else "offline", "models": statuses})
             # Polling and page loads never wake a job or update activity.
             try:
                 status, headers, body = request(manager.backend + path, timeout=5)
+                if routes and status == 200 and (json.loads(body).get("model_key") != manager.model_key
+                                                or json.loads(body).get("model_root") != manager.api.model_root):
+                    return self.json_reply(503, {"detail": "Backend identity mismatch"})
                 self.reply(status, body, headers.get("content-type", "application/json"))
-            except (OSError, http.client.HTTPException):
+            except (OSError, ValueError, AttributeError, http.client.HTTPException):
                 self.json_reply(503, {"detail": "后端未连接；执行分析时将按需启动"})
 
         def do_POST(self):
@@ -624,12 +718,19 @@ def handler_for(manager, tasks=None):
                 try:
                     if json.loads(body) != {"backend_confirmed_idle": True}:
                         raise LifecycleError("Explicit backend idle confirmation is required")
+                    manager = single
+                    if routes:
+                        keys = parse_qs(urlsplit(self.path).query).get("model_key", [])
+                        if len(keys) != 1 or keys[0] not in routes:
+                            raise LifecycleError("Specify a single model_key")
+                        manager = routes[keys[0]]
                     manager.acknowledge_idle()
                     return self.json_reply(200, manager.snapshot())
                 except (ValueError, LifecycleError) as exc:
                     return self.json_reply(409, {"detail": str(exc)})
             if len(body) != length or not valid_payload(body):
                 return self.json_reply(422, {"detail": "Invalid analysis request"})
+            manager = routes[json.loads(body)["model_key"]] if routes else single
             if "respond-async" in self.headers.get("Prefer", "").lower():
                 try:
                     task_id = tasks.submit(body, self.headers.get("Idempotency-Key"))
@@ -650,36 +751,59 @@ def handler_for(manager, tasks=None):
     return Handler
 
 
+def load_managers():
+    base = os.environ.get("JRUN_BASE_URL", "http://172.17.0.1:8090")
+    state = Path(os.environ.get("STATE_DIR", "/state"))
+    directory = os.environ.get("JOBS_DIR")
+    options = dict(idle_seconds=int(os.environ.get("IDLE_SECONDS", "1800" if directory else "21600")),
+                   startup_timeout=int(os.environ.get("STARTUP_TIMEOUT", "1800")),
+                   inference_timeout=int(os.environ.get("INFERENCE_TIMEOUT", "900")))
+    if not directory:
+        config = Path(os.environ.get("JOB_CONFIG", "/etc/toxicity/job.yaml")).read_bytes()
+        api = Jrun(base, config, os.environ.get("JOB_NAME", "flagsafe-toxicity-backend"))
+        return Manager(api, os.environ.get("BACKEND_BASE_URL", "http://127.0.0.1:7863"), state, **options)
+    root = Path(directory)
+    plan = json.loads((root / "plan.json").read_text())
+    validate_plan(plan)
+    managers = {}
+    for key, route in plan["routes"].items():
+        config = (root / (key + ".yaml")).read_bytes()
+        api = Jrun(base, config, route["job_name"])
+        validate_job(yaml.safe_load(config)["job"], key, plan)
+        managers[key] = Manager(api, f"http://127.0.0.1:{route['port']}", state / key,
+                                model_key=key, policy_dir=state, **options)
+    return managers
+
+
 def main():
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     os.umask(0o077)
-    config = Path(os.environ.get("JOB_CONFIG", "/etc/toxicity/job.yaml")).read_bytes()
-    api = Jrun(os.environ.get("JRUN_BASE_URL", "http://172.17.0.1:8090"), config,
-               os.environ.get("JOB_NAME", "flagsafe-toxicity-backend"))
-    manager = Manager(api, os.environ.get("BACKEND_BASE_URL", "http://127.0.0.1:7863"),
-                      os.environ.get("STATE_DIR", "/state"),
-                      idle_seconds=int(os.environ.get("IDLE_SECONDS", "21600")),
-                      startup_timeout=int(os.environ.get("STARTUP_TIMEOUT", "1800")),
-                      inference_timeout=int(os.environ.get("INFERENCE_TIMEOUT", "900")))
-    if not 60 <= manager.idle_limit() <= 604800:
-        raise LifecycleError("Idle timeout must be between 60 seconds and 7 days")
-    LOG.info("Starting version=" + VERSION + "; job=%s config_sha256=%s idle_limit=%ss auto_stop=%s", api.job_name,
-             hashlib.sha256(config).hexdigest(), manager.idle_limit(),
-             manager.snapshot()["auto_stop_enabled"])
+    try:
+        target = load_managers()
+    except yaml.YAMLError:
+        raise SystemExit("Invalid job YAML. Check the mounted files.")
+    managers = list(target.values()) if isinstance(target, dict) else [target]
     shutdown = threading.Event()
 
-    def watch():
+    def watch(manager):
         while not shutdown.wait(15):
             try:
                 manager.tick()
             except Exception as exc:
                 with manager.cv:
-                    manager.last_error = api.safe_error(exc)
-                LOG.error("Idle check failed: %s", api.safe_error(exc))
+                    manager.last_error = manager.api.safe_error(exc)
+                LOG.error("Idle check failed for %s: %s", manager.api.job_name, manager.last_error)
 
-    server = ThreadingHTTPServer(("127.0.0.1", 8091), handler_for(manager))
+    server = ThreadingHTTPServer(("127.0.0.1", 8091), handler_for(target))
     server.daemon_threads = True
-    threading.Thread(target=watch, daemon=True).start()
+    for manager in managers:
+        if not 60 <= manager.idle_limit() <= 604800:
+            raise LifecycleError("Idle timeout must be between 60 seconds and 7 days")
+        LOG.info("Starting version=%s job=%s config_sha256=%s idle_limit=%ss auto_stop=%s",
+                 VERSION, manager.api.job_name, hashlib.sha256(manager.api.config).hexdigest(),
+                 manager.idle_limit(), manager.snapshot()["auto_stop_enabled"])
+    for manager in managers:
+        threading.Thread(target=watch, args=(manager,), daemon=True).start()
 
     def stop(signum, frame):
         shutdown.set()

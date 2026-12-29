@@ -1,3 +1,4 @@
+# Historical GPT-2 example. lifecycle/fleet.py renders one provider per model.
 serverAddr = "{{ .Envs.FRP_PROVIDER_ADDR }}"
 serverPort = 80
 transport.protocol = "websocket"

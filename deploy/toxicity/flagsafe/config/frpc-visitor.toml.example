@@ -12,3 +12,19 @@ serverName = "safelens-backend-b"
 secretKey = "{{ .Envs.FRP_B_SECRET_KEY }}"
 bindAddr = "127.0.0.1"
 bindPort = 7863
+
+[[visitors]]
+name = "toxicity-local-llama2"
+type = "stcp"
+serverName = "flagsafe-toxicity-llama2"
+secretKey = "{{ .Envs.FRP_LLAMA2_SECRET_KEY }}"
+bindAddr = "127.0.0.1"
+bindPort = 7864
+
+[[visitors]]
+name = "toxicity-local-mistral"
+type = "stcp"
+serverName = "flagsafe-toxicity-mistral"
+secretKey = "{{ .Envs.FRP_MISTRAL_SECRET_KEY }}"
+bindAddr = "127.0.0.1"
+bindPort = 7865

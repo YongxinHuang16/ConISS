@@ -1,3 +1,4 @@
+# Historical single-Job fixture only. Use frontend/jrun/ for the three-model deployment.
 description: FlagSafe Toxicity inference backend
 experiment:
   name: flagsafe-toxicity-jrun
@@ -5,7 +6,7 @@ experiment:
   proj_id: REPLACE_PROJECT_ID
 job:
   name: flagsafe-toxicity-backend
-  image: REPLACE_WITH_JIUDING_BACKEND_IMAGE_V1_0_4
+  image: REPLACE_WITH_JIUDING_BACKEND_IMAGE_V1_0_5
   image_region: PRIVATE
   commands: [/app/start_backend.sh]
   envs:

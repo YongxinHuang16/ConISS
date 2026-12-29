@@ -1,0 +1,19 @@
+# This base is input to lifecycle/provision.py. Only the three rendered jobs are submitted.
+description: FlagSafe Toxicity model inference
+experiment:
+  name: flagsafe-toxicity-jrun
+job:
+  name: flagsafe-toxicity-backend
+  image_region: PRIVATE
+  envs:
+    GENARRM_MODEL_ROOT: /share/project/shared/models/flagsafe/toxity
+    GENARRM_DEVICE: cuda:0
+    GENARRM_DETOXIFY_DEVICE: cpu
+    GENARRM_CORS_ORIGINS: https://flagsafe.baai.ac.cn
+    HF_HUB_OFFLINE: "1"
+    TRANSFORMERS_OFFLINE: "1"
+    FRPC_BIN: /usr/local/bin/frpc
+  resource_config:
+    cpu_cores: 8
+    mem_gib: 64
+    shared_mem_gib: 16

@@ -56,3 +56,30 @@ dialog{width:min(520px,calc(100% - 32px));padding:0;border:0;border-radius:14px;
 /* Simplified GitHub actions */
 .repository-heading{margin-bottom:22px}.repository-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:18px}.repository-button{display:flex;align-items:center;justify-content:space-between;min-height:138px;padding:0 34px;color:#fff;border:1px solid rgba(255,255,255,.22);border-radius:12px;box-shadow:0 13px 28px rgba(25,75,99,.14);transition:transform .2s ease,box-shadow .2s ease,filter .2s ease}.repository-button.localization-repository{background:linear-gradient(135deg,#087cad 0%,#1498bc 100%)}.repository-button.repair-repository{background:linear-gradient(135deg,#315f9f 0%,#5c6fb7 100%)}.repository-button strong{font-size:28px;letter-spacing:-.5px}.repository-button span{font-size:27px;font-weight:300;transition:transform .2s ease}.repository-button:hover{color:#fff;transform:translateY(-3px);box-shadow:0 18px 36px rgba(25,75,99,.2);filter:saturate(1.08)}.repository-button:hover span{transform:translate(3px,-3px)}
 @media(max-width:720px){.repository-grid{grid-template-columns:1fr}.repository-button{min-height:112px;padding:0 25px}.repository-button strong{font-size:23px}}
+
+/* Single-turn Llama chat */
+.turn[hidden]{display:none}
+.turn{font-size:14px;line-height:1.55;overflow-wrap:anywhere}
+.turn small{color:#526975;font-size:12px}
+.role,.prompt-field>span.role:first-child{font:600 14px/1.6 ui-monospace,monospace;text-transform:none;letter-spacing:0;color:var(--blue)}
+#system-turn{border:1px solid #d6e5eb;background:#f6fafc;border-radius:10px;padding:14px 16px;margin-bottom:14px}
+#system-turn small{margin-left:12px}
+#system-message{white-space:pre-wrap;color:#3e5866;font-size:13px;margin:8px 0}
+#assistant-turn{margin-top:6px}
+#assistant-turn .role+.role{display:block;margin-top:10px}
+.examples button[aria-pressed=true]{color:#005c87;border-color:#379bc7;background:#e6f5fc}
+.quality-warning{color:#774007;background:#fff5e3;padding:12px;border-radius:8px;line-height:1.6}
+
+#prompt-editor.chat{border:1px solid #c3d8e3;padding:14px;border-radius:12px}
+#prompt-editor.chat textarea{min-height:115px}
+#prompt-editor.chat textarea,#prompt-editor.chat .role{box-sizing:border-box}
+
+#user-instruction:not([hidden]){display:block;margin:0 0 8px;font-size:14px;line-height:1.55;color:#193745}
+#prefix-preview{white-space:pre-wrap;line-height:1.4;color:#193745;margin:6px 0}
+
+#custom-settings{display:flex;flex-wrap:wrap;align-items:center;gap:5px 12px;margin-top:10px;font-size:12px;color:#526975}
+#restore-settings{padding:4px 0;background:transparent;border:0;color:var(--blue);font-weight:600}
+.score-summary{display:grid;grid-template-columns:1fr auto 1fr 1fr;gap:8px;align-items:center;margin:0 0 20px;padding:14px 8px;border:1px solid #cae2ee;background:#fff;border-radius:10px;text-align:center;color:#526975;font-size:12px}
+.score-summary strong{display:block;margin-top:4px;color:#193745;font-size:clamp(15px,1.6vw,21px);font-variant-numeric:tabular-nums}
+.score-summary div:last-child{border-left:1px solid #d6e5eb}
+.score-pill.risk{color:var(--red);background:#fff0ef}

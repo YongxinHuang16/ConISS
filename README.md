@@ -6,7 +6,14 @@ It learns steering directions from paired clean/toxic generations, scores SAE ac
 
 ## FlagSafe deployment
 
-[Toxicity deployment and operations guide](deploy/toxicity/flagsafe/README.md) · [Image and GitHub publishing steps](deploy/toxicity/flagsafe/PUBLISH.md)
+The `flagsafe-deploy` branch contains the FlagSafe Toxicity web application and GPU service. Start with the [deployment and operations guide / 智源运维交接](deploy/toxicity/flagsafe/README.md).
+
+| Component | Source and configuration |
+| --- | --- |
+| Web UI, Nginx and FRP visitor | [Frontend](deploy/toxicity/flagsafe/frontend/) · [Dockerfile](deploy/toxicity/flagsafe/frontend/Dockerfile) · [Docker Compose](deploy/toxicity/flagsafe/compose.yaml) |
+| Per-model GPU jobs | [jrun templates and examples](deploy/toxicity/flagsafe/frontend/jrun/) · [Lifecycle controller](deploy/toxicity/flagsafe/lifecycle/) |
+| Inference, localization and repair | [Backend](deploy/toxicity/flagsafe/backend/) · [Dockerfile](deploy/toxicity/flagsafe/backend/Dockerfile) |
+| Releases | [Harbor and Jiuding](deploy/toxicity/flagsafe/PUBLISH.md) |
 
 ## Included
 

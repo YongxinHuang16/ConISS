@@ -5,10 +5,10 @@ FRONTEND="${FRONTEND_CONTAINER:-toxicity-frontend}"
 CONTROLLER="toxicity-lifecycle"
 JOB_CONFIG_PATH="${JOB_CONFIG_PATH:-/root/debug_hyx/toxicity-jrun-b/toxicity-backend-b.plain.yaml}"
 STATE="$TASK_DIR/state"
-IMAGE="toxicity-lifecycle:v1.0.3"
+IMAGE="toxicity-lifecycle:v1.1.3"
 
 snapshot() {
-  docker exec "$FRONTEND" wget -q -O- -T 25 "http://127.0.0.1:8091/_lifecycle/status${1:-}"
+  docker exec "$FRONTEND" wget -q -O- -T 60 "http://127.0.0.1:8091/_lifecycle/status${1:-}"
 }
 
 case "${1:-status}" in
@@ -17,8 +17,32 @@ case "${1:-status}" in
     docker image inspect "$BASE_IMAGE" >/dev/null
     docker build --pull=false --build-arg "BASE_IMAGE=$BASE_IMAGE" -t "$IMAGE" "$TASK_DIR"
     ;;
-  start)
-    test -s "$JOB_CONFIG_PATH"
+  verify-multi)
+    jobs="${JOBS_DIR:-/root/debug_hyx/three-job-runtime-v1.1.3/jobs}"
+    test -s "$jobs/plan.json"
+    docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges \
+      --tmpfs /state:rw,noexec,nosuid,mode=0700 -e JOBS_DIR=/etc/toxicity/jobs \
+      -v "$jobs:/etc/toxicity/jobs:ro" --entrypoint python "$IMAGE" -B -c '
+import service
+try:
+    controllers = service.load_managers()
+    assert len(controllers) == 3
+except Exception as exc:
+    raise SystemExit("Configuration check failed: " + type(exc).__name__)
+for key, manager in controllers.items():
+    print(key, manager.api.job_name, manager.backend)
+'
+    ;;
+  start|start-multi)
+    if [[ "$1" == start-multi ]]; then
+      jobs="${JOBS_DIR:-/root/debug_hyx/three-job-runtime-v1.1.3/jobs}"
+      test -s "$jobs/plan.json"
+      config=(-e JOBS_DIR=/etc/toxicity/jobs -e IDLE_SECONDS=1800 -v "$jobs:/etc/toxicity/jobs:ro")
+    else
+      test -s "$JOB_CONFIG_PATH"
+      config=(-e BACKEND_BASE_URL=http://127.0.0.1:7863 -e JOB_NAME=flagsafe-toxicity-backend
+              -e IDLE_SECONDS=21600 -v "$JOB_CONFIG_PATH:/etc/toxicity/job.yaml:ro")
+    fi
     docker inspect "$FRONTEND" --format '{{.State.Running}}' | grep -qx true
     if docker inspect "$CONTROLLER" >/dev/null 2>&1; then
       echo "Controller already exists. Use status; do not create a second controller." >&2
@@ -34,10 +58,7 @@ case "${1:-status}" in
       --network "container:$FRONTEND" \
       --read-only --cap-drop ALL --security-opt no-new-privileges \
       -e JRUN_BASE_URL="${JRUN_BASE_URL:-http://172.17.0.1:8090}" \
-      -e BACKEND_BASE_URL=http://127.0.0.1:7863 \
-      -e JOB_NAME=flagsafe-toxicity-backend \
-      -e IDLE_SECONDS=21600 \
-      -v "$JOB_CONFIG_PATH:/etc/toxicity/job.yaml:ro" \
+      "${config[@]}" \
       -v "$STATE:/state" \
       "$IMAGE"
     ;;
@@ -58,7 +79,7 @@ case "${1:-status}" in
     ;;
   async-assets)
     CURRENT="$(snapshot)"
-    python3 -c 'import json,sys; assert json.loads(sys.argv[1]).get("version") in {"1.0.1", "1.0.2", "1.0.3"}, "Start lifecycle v1.0.1 or later before patching frontend assets"' "$CURRENT"
+    python3 -c 'import json,sys; assert json.loads(sys.argv[1]).get("version") in {"1.0.1", "1.0.2", "1.0.3", "1.1.2", "1.1.3"}, "Start lifecycle v1.0.1 or later before patching frontend assets"' "$CURRENT"
     docker cp "$FRONTEND:/usr/share/nginx/html/app.js" "$TASK_DIR/app.live.js"
     docker cp "$FRONTEND:/usr/share/nginx/html/index.html" "$TASK_DIR/index.live.html"
     if [[ ! -e "$TASK_DIR/app.before-async.js" ]]; then
@@ -81,7 +102,7 @@ case "${1:-status}" in
     ;;
   timeout)
     VALUE="${2:?Usage: ./manage.sh timeout SECONDS}"
-    [[ "$VALUE" =~ ^[0-9]+$ ]] && (( VALUE >= 60 && VALUE <= 604800 ))
+    [[ "$VALUE" =~ ^[1-9][0-9]{1,5}$ ]] && (( VALUE >= 60 && VALUE <= 604800 )) || exit 2
     mkdir -p "$STATE"
     printf '%s\n' "$VALUE" > "$STATE/idle-seconds.next"
     mv "$STATE/idle-seconds.next" "$STATE/idle-seconds"
@@ -110,13 +131,16 @@ case "${1:-status}" in
     ;;
   status)
     docker ps -a --filter "name=^/$CONTROLLER$" --format 'table {{.Names}}\t{{.Image}}\t{{.Status}}'
+    shift || true
     QUERY=""
-    if [[ "${2:-}" == "--refresh" ]]; then
-      QUERY="?refresh=1"
-    elif [[ -n "${2:-}" ]]; then
-      echo "Usage: ./manage.sh status [--refresh]" >&2
-      exit 2
-    fi
+    for arg in "$@"; do
+      case "$arg" in
+        --refresh) item=refresh=1 ;;
+        gpt2-small|llama2-7b-chat|mistral-7b-base) item="model_key=$arg" ;;
+        *) echo "Usage: ./manage.sh status [--refresh] [model_key]" >&2; exit 2 ;;
+      esac
+      if [[ -z "$QUERY" ]]; then QUERY="?$item"; else QUERY="$QUERY&$item"; fi
+    done
     snapshot "$QUERY" | python3 -m json.tool
     ;;
   logs)
@@ -127,13 +151,18 @@ case "${1:-status}" in
       echo "First confirm there is no inference still running on Jiuding; then use --backend-confirmed-idle." >&2
       exit 1
     }
+    case "${3:-}" in
+      "") query="" ;;
+      gpt2-small|llama2-7b-chat|mistral-7b-base) query="?model_key=$3" ;;
+      *) exit 2 ;;
+    esac
     docker exec "$FRONTEND" wget -q -O- -T 10 \
       --header='Content-Type: application/json' \
       --post-data='{"backend_confirmed_idle":true}' \
-      http://127.0.0.1:8091/_lifecycle/acknowledge-idle
+      "http://127.0.0.1:8091/_lifecycle/acknowledge-idle$query"
     ;;
   *)
-    echo "Usage: $0 {build|start|route-on|async-assets|sync-assets|timeout SECONDS|enable|disable|status|logs|route-off|acknowledge-idle --backend-confirmed-idle}" >&2
+    echo "Usage: $0 {build|verify-multi|start|start-multi|route-on|async-assets|sync-assets|timeout SECONDS|enable|disable|status [--refresh] [model_key]|logs|route-off|acknowledge-idle --backend-confirmed-idle}" >&2
     exit 2
     ;;
 esac

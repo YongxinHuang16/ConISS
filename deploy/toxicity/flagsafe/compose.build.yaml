@@ -1,0 +1,6 @@
+# docker compose -f compose.yaml -f compose.build.yaml ... for local frontend builds
+services:
+  frontend:
+    image: toxicity-frontend:v1.1.4-handoff
+    build: ./frontend
+    pull_policy: never
